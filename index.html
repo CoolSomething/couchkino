@@ -54,7 +54,7 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14p
 .empty b{color:var(--ink);font-family:Syne,Inter;font-size:24px;display:block;margin-bottom:6px}
 #unlock{position:absolute;inset:0;display:grid;place-items:center;background:#000b;z-index:5}
 .under{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;color:var(--mute);font-size:14px}
-.under .now{margin-right:auto;overflow-wrap:anywhere}
+.under .now{margin-right:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 200px}
 aside{display:grid;gap:16px;align-content:start}
 .box{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px}
 .box h2{font-size:16px;margin:0 0 10px;display:flex;justify-content:space-between;align-items:center}
@@ -169,7 +169,9 @@ aside{display:grid;gap:16px;align-content:start}
 const $ = id => document.getElementById(id);
 const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
 const PREFIX = 'couchkino-dp/v1/';
-const DRIFT = 1.5;          // Sekunden Abweichung, ab der nachgespult wird
+const DRIFT = 2.5;          // Sekunden Abweichung, ab der nachgespult wird
+let lastFix = 0;            // wann zuletzt nachgespult wurde (Abkühlzeit gegen Hin-und-her-Springen)
+let unlocked = false;       // Nutzer hat schon einmal geklickt
 const HEARTBEAT = 4000;     // ms, wie oft der Steuernde seinen Stand sendet
 const cid = Math.random().toString(36).slice(2, 10);
 
@@ -228,7 +230,8 @@ function parseLink(raw){
 function shortName(url){
   const p = parseLink(url); if (!p) return url;
   if (p.kind === 'yt') return 'YouTube · ' + p.id;
-  try { const u = new URL(url); return decodeURIComponent(u.pathname.split('/').pop() || u.hostname) } catch { return url }
+  let n = url; try { const u = new URL(url); n = decodeURIComponent(u.pathname.split('/').pop() || u.hostname) } catch {}
+  return n.length > 60 ? n.slice(0, 57) + '…' : n;
 }
 
 /* ---------- Player-Adapter ---------- */
@@ -268,27 +271,43 @@ function makeYT(id, start){
       time(){ return ready ? (p.getCurrentTime() || 0) : 0 },
       playing(){ const s = p.getPlayerState(); return s === 1 || s === 3 },
       buffering(){ return p.getPlayerState() === 3 },
+      stuck(){ const s = p.getPlayerState(); return s === -1 || s === 5 },
       destroy(){ try { p.destroy() } catch {} }
     };
   });
 }
 
 let hls = null;
+// Links ohne Dateiendung können eine HLS-Playlist sein: die ersten Bytes ansehen
+async function sniffHls(url){
+  if (/\.m3u8(\?|$)/i.test(url)) return true;
+  if (/\.(mp4|webm|ogv|mov|m4v|mkv)(\?|$)/i.test(url)) return false;
+  try {
+    const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 4000);
+    const r = await fetch(url, { signal: ctl.signal });
+    const ct = r.headers.get('content-type') || '';
+    if (/mpegurl/i.test(ct)) { ctl.abort(); clearTimeout(tm); return true }
+    const rd = r.body.getReader(); const { value } = await rd.read(); ctl.abort(); clearTimeout(tm);
+    return new TextDecoder().decode(value.slice(0, 16)).startsWith('#EXTM3U');
+  } catch { return false }
+}
 function makeFile(url){
-  return new Promise(res => {
+  return new Promise(async res => {
     const v = $('vid');
     if (hls) { hls.destroy(); hls = null }
     let blocked = false;
-    if (/\.m3u8(\?|$)/i.test(url) && window.Hls && Hls.isSupported()) { hls = new Hls(); hls.loadSource(url); hls.attachMedia(v) }
+    const isHls = await sniffHls(url);
+    if (isHls && window.Hls && Hls.isSupported()) { hls = new Hls(); hls.loadSource(url); hls.attachMedia(v) }
     else v.src = url;
     const api = {
       onEvent(){},
-      play(){ const pr = v.play(); if (pr) pr.then(() => { blocked = false; $('unlock').classList.add('hide') }).catch(e => { if (e.name === 'NotAllowedError') { blocked = true; $('unlock').classList.remove('hide') } }) },
+      play(){ const pr = v.play(); if (pr) pr.then(() => { blocked = false; $('unlock').classList.add('hide') }).catch(e => { if (e.name === 'NotAllowedError') { blocked = true; if (!unlocked) $('unlock').classList.remove('hide') } }) },
       pause(){ v.pause() },
       seek(t){ if (isFinite(t)) v.currentTime = t },
       time(){ return v.currentTime || 0 },
       playing(){ return !v.paused && !v.ended },
       buffering(){ return v.readyState < 3 },
+      stuck(){ return blocked },
       destroy(){ v.removeAttribute('src'); v.load(); if (hls) { hls.destroy(); hls = null } }
     };
     v.onplay = () => api.onEvent('play');
@@ -298,7 +317,12 @@ function makeFile(url){
     v.onerror = () => toast('Video lässt sich nicht laden. Ist es ein direkter Link auf eine Videodatei?');
     let done = false;
     const fin = () => { if (!done) { done = true; res(api) } };
-    v.onloadedmetadata = fin; setTimeout(fin, 4000);
+    v.onloadedmetadata = () => {
+      if (!isHls && v.duration && v.duration < 15 && !/\.(mp4|webm|ogv|mov|m4v)(\?|$)/i.test(url))
+        toast('Das ist nur ein Schnipsel (' + Math.round(v.duration) + ' s) des Videos. Nimm den Link zur .m3u8-Playlist.');
+      fin();
+    };
+    setTimeout(fin, 6000);
   });
 }
 
@@ -343,13 +367,14 @@ async function applyState(s, force){
   const pl = await ensureLoaded(s.url);
   if (!pl || state !== s) return;
   const want = targetTime(s);
-  if (force || Math.abs(pl.time() - want) > DRIFT) { quiet(1200); pl.seek(want) }
+  const now = Date.now();
+  if (force || (Math.abs(pl.time() - want) > DRIFT && !pl.buffering() && now - lastFix > 5000)) { lastFix = now; quiet(2500); pl.seek(want) }
   if (s.playing && !pl.playing()) {
-    quiet(1200); pl.play();
-    // Browser blockiert Autoplay? Dann Knopf zum Freischalten zeigen
-    setTimeout(() => { if (state && state.playing && player === pl && !pl.playing()) $('unlock').classList.remove('hide') }, 2500);
+    quiet(2500); pl.play();
+    // Browser blockiert Autoplay? Dann einmal Knopf zum Freischalten zeigen
+    if (!unlocked) setTimeout(() => { if (state && state.playing && player === pl && pl.stuck()) $('unlock').classList.remove('hide') }, 3000);
   }
-  else if (!s.playing && pl.playing()) { quiet(1200); pl.pause() }
+  else if (!s.playing && pl.playing()) { quiet(2500); pl.pause() }
   renderInfo();
 }
 
@@ -371,8 +396,14 @@ function onLocal(ev){
     else publishState({ playing: false, t: player.time() });
     return;
   }
+  const t = player.time();
+  const off = Math.abs(t - targetTime(state));
+  // Nur echte Nutzeraktionen weitergeben: Play/Pause, die vom Raum-Stand abweichen, oder deutliches Spulen
+  if (ev === 'play' && state.playing && off < DRIFT + 1) return;
+  if (ev === 'pause' && !state.playing) return;
+  if (ev === 'seek' && off < DRIFT + 1) return;
   const playing = ev === 'seek' ? player.playing() : ev === 'play';
-  publishState({ playing, t: player.time() });
+  publishState({ playing, t });
 }
 
 function playNext(){
@@ -391,14 +422,14 @@ setInterval(() => {
   const now = Date.now(), t = player.time(), pl = player.playing();
   if (lastPoll && now >= quietUntil && !player.buffering() && !lastPoll.buf && parseLink(state.url)?.kind === 'yt') {
     const exp = lastPoll.t + (lastPoll.pl ? (now - lastPoll.now) / 1000 : 0);
-    if (Math.abs(t - exp) > 2) publishState({ playing: pl, t });
+    if (Math.abs(t - exp) > 2 && Math.abs(t - targetTime(state)) > DRIFT + 1) publishState({ playing: pl, t });
   }
   lastPoll = { t, pl, now, buf: player.buffering() };
 }, 500);
 
 setInterval(() => {
   // Wer zuletzt gesteuert hat, schickt regelmäßig seinen Stand, damit alle synchron bleiben
-  if (!player || !state || state.by !== cid || !state.playing || Date.now() < quietUntil) return;
+  if (!player || !state || state.by !== cid || !state.playing || Date.now() < quietUntil || !player.playing() || player.buffering()) return;
   publishState({ playing: true, t: player.time() });
 }, HEARTBEAT);
 
@@ -540,7 +571,7 @@ $('queueBtn').addEventListener('click', () => {
 });
 $('nextBtn').addEventListener('click', playNext);
 $('resyncBtn').addEventListener('click', () => { if (state) applyState(state, true) });
-$('unlockBtn').addEventListener('click', () => { $('unlock').classList.add('hide'); if (state) { if (player) player.play(); applyState(state, true) } });
+$('unlockBtn').addEventListener('click', () => { unlocked = true; $('unlock').classList.add('hide'); if (state) { if (player) player.play(); applyState(state, true) } });
 $('copyBtn').addEventListener('click', async () => {
   const link = location.href.split('#')[0] + '#' + room;
   try { await navigator.clipboard.writeText(link); toast('Link kopiert – schick ihn deinen Freunden') }
