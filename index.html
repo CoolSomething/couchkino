@@ -52,6 +52,9 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14p
 .stage>div,.stage video,.stage iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
 .empty{display:grid;place-items:center;text-align:center;color:var(--mute);padding:20px}
 .empty b{color:var(--ink);font-family:Syne,Inter;font-size:24px;display:block;margin-bottom:6px}
+.vbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.vbar #vTime{color:var(--mute);font-size:14px;font-variant-numeric:tabular-nums;margin-right:auto}
+.vol{display:flex;align-items:center;gap:8px}.vol input{width:120px;min-height:0;padding:0}
 #unlock{position:absolute;inset:0;display:grid;place-items:center;background:#000b;z-index:5}
 .under{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;color:var(--mute);font-size:14px}
 .under .now{margin-right:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 200px}
@@ -125,12 +128,22 @@ aside{display:grid;gap:16px;align-content:start}
         <input id="urlIn" placeholder="YouTube-Link oder direkter Videolink (.mp4, .webm, .m3u8) einfügen" autocomplete="off">
         <button class="pri" type="submit">Jetzt abspielen</button>
         <button class="ghost" type="button" id="queueBtn">In die Warteschlange</button>
+        <button class="ghost" type="button" id="fileBtn">Eigene Datei streamen</button>
+        <input type="file" id="fileIn" accept="video/*,.mkv,.mp4,.webm,.mov" hidden>
       </form>
       <div class="stage" id="stage">
-        <div class="empty" id="emptyMsg"><div><b>Noch läuft nichts</b>Füge oben einen Link ein. Alle im Raum sehen das Video sofort.</div></div>
+        <div class="empty" id="emptyMsg"><div><b>Noch läuft nichts</b>Füge oben einen Link ein oder streame eine eigene Datei. Alle im Raum sehen das Video sofort.</div></div>
         <div id="ytHost" class="hide"><div id="yt"></div></div>
         <video id="vid" class="hide" controls playsinline></video>
+        <video id="rvid" class="hide" playsinline autoplay></video>
         <div id="unlock" class="hide"><button class="pri" id="unlockBtn">Klicken zum Mitschauen</button></div>
+      </div>
+      <div class="vbar hide" id="vbar">
+        <button class="pri" id="vPlay">Play/Pause</button>
+        <button class="ghost" id="vBack">−10 s</button>
+        <button class="ghost" id="vFwd">+10 s</button>
+        <span id="vTime"></span>
+        <label class="vol">Lautstärke <input type="range" id="vVol" min="0" max="1" step="0.05" value="1"></label>
       </div>
       <div class="under">
         <span class="now" id="nowTxt">Kein Video</span>
@@ -210,6 +223,8 @@ function askName(){
 
 /* ---------- Links erkennen ---------- */
 function parseLink(raw){
+  const sm = /^stream:([a-z0-9]{4,12}):(.{1,200})$/.exec(String(raw).trim());
+  if (sm) { let name = sm[2].replace(/~[a-z0-9]{4}$/, ''); try { name = decodeURIComponent(name) } catch {} return { kind: 'stream', host: sm[1], name, url: raw.trim(), start: 0 } }
   let u; try { u = new URL(raw.trim()) } catch { return null }
   if (!/^https?:$/.test(u.protocol)) return null;
   const host = u.hostname.replace(/^www\.|^m\.|^music\./, '');
@@ -230,6 +245,7 @@ function parseLink(raw){
 function shortName(url){
   const p = parseLink(url); if (!p) return url;
   if (p.kind === 'yt') return 'YouTube · ' + p.id;
+  if (p.kind === 'stream') return 'Datei von ' + ((people.get(p.host) || {}).name || 'jemandem') + ': ' + (p.name.length > 50 ? p.name.slice(0, 47) + '…' : p.name);
   let n = url; try { const u = new URL(url); n = decodeURIComponent(u.pathname.split('/').pop() || u.hostname) } catch {}
   return n.length > 60 ? n.slice(0, 57) + '…' : n;
 }
@@ -280,6 +296,7 @@ function makeYT(id, start){
 let hls = null;
 // Links ohne Dateiendung können eine HLS-Playlist sein: die ersten Bytes ansehen
 async function sniffHls(url){
+  if (url.startsWith('blob:')) return false;
   if (/\.m3u8(\?|$)/i.test(url)) return true;
   if (/\.(mp4|webm|ogv|mov|m4v|mkv)(\?|$)/i.test(url)) return false;
   try {
@@ -336,11 +353,23 @@ async function ensureLoaded(url){
     const info = parseLink(url);
     $('emptyMsg').classList.toggle('hide', !!info);
     $('ytHost').classList.toggle('hide', !info || info.kind !== 'yt');
-    $('vid').classList.toggle('hide', !info || info.kind !== 'file');
+    const isHost = info && info.kind === 'stream' && info.host === cid;
+    $('vid').classList.toggle('hide', !info || !(info.kind === 'file' || isHost));
+    $('rvid').classList.toggle('hide', !info || info.kind !== 'stream' || isHost);
+    $('vbar').classList.toggle('hide', !info || info.kind !== 'stream' || isHost);
     $('unlock').classList.add('hide');
+    closePeers();
+    $('emptyMsg').firstElementChild.innerHTML = '<b>Noch läuft nichts</b>Füge oben einen Link ein oder streame eine eigene Datei. Alle im Raum sehen das Video sofort.';
     if (!info) return null;
+    if (isHost && (!localFile || localFile.key !== url)) {
+      $('emptyMsg').classList.remove('hide'); $('vid').classList.add('hide');
+      $('emptyMsg').firstElementChild.innerHTML = '<b>Datei weg</b>Die Seite wurde neu geladen. Wähle die Datei mit „Eigene Datei streamen“ nochmal aus.';
+      return null;
+    }
     quiet(3000);
-    const pl = info.kind === 'yt' ? await makeYT(info.id, info.start) : await makeFile(info.url);
+    const pl = info.kind === 'yt' ? await makeYT(info.id, info.start)
+      : info.kind === 'stream' ? (isHost ? await makeFile(localFile.blob) : makeViewer(info.host))
+      : await makeFile(info.url);
     if (loadedUrl !== url) { pl.destroy(); return null }
     pl.onEvent = ev => onLocal(ev);
     player = pl; lastPoll = null;
@@ -349,6 +378,111 @@ async function ensureLoaded(url){
   loading = { url, p };
   try { return await p } finally { if (loading && loading.url === url) loading = null }
 }
+
+/* ---------- Eigene Datei: live per WebRTC an alle streamen ---------- */
+// Der Browser der Person mit der Datei spielt sie ab und schickt Bild und Ton direkt an die anderen.
+// Verbindungsaufbau (Signalisierung) läuft über denselben Broker, Topic <raum>/rtc/<empfänger>.
+const ICE = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
+let localFile = null;        // {key, blob, name}
+const peers = new Map();     // andere cid -> RTCPeerConnection
+let hostStream = null;
+let viewerHello = null;
+
+function closePeers(){
+  for (const pc of peers.values()) try { pc.close() } catch {}
+  peers.clear(); hostStream = null;
+  clearInterval(viewerHello); viewerHello = null;
+  const rv = $('rvid'); rv.srcObject = null;
+}
+function rtcSend(to, msg){
+  if (client && client.connected) client.publish(PREFIX + room + '/rtc/' + to, JSON.stringify(Object.assign({ from: cid, key: state && state.url }, msg)));
+}
+function gathered(pc){
+  return new Promise(res => {
+    if (pc.iceGatheringState === 'complete') return res();
+    const t = setTimeout(res, 3000);
+    pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res() } });
+  });
+}
+function getHostStream(){
+  const v = $('vid');
+  if (!hostStream) hostStream = v.captureStream ? v.captureStream() : v.mozCaptureStream();
+  return hostStream;
+}
+async function hostOffer(to){
+  const st = getHostStream();
+  // Spuren entstehen erst, wenn das Video Daten hat
+  for (let i = 0; i < 20 && st.getTracks().length < 1; i++) await new Promise(r => setTimeout(r, 250));
+  if (!st.getTracks().length) return;
+  if (st.getTracks().length < 2) await new Promise(r => setTimeout(r, 800));   // Tonspur kommt oft kurz nach dem Bild
+  const old = peers.get(to); if (old) try { old.close() } catch {}
+  const pc = new RTCPeerConnection(ICE); peers.set(to, pc);
+  for (const tr of st.getTracks()) pc.addTrack(tr, st);
+  st.onaddtrack = e => { try { pc.addTrack(e.track, st) } catch {} };
+  pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') { pc.close(); if (peers.get(to) === pc) peers.delete(to) } };
+  await pc.setLocalDescription(await pc.createOffer());
+  await gathered(pc);
+  // Qualität: bis 6 Mbit/s Video
+  for (const sn of pc.getSenders()) if (sn.track && sn.track.kind === 'video') { try { const pr = sn.getParameters(); pr.encodings = pr.encodings && pr.encodings.length ? pr.encodings : [{}]; pr.encodings[0].maxBitrate = 6e6; await sn.setParameters(pr) } catch {} }
+  rtcSend(to, { type: 'offer', sdp: pc.localDescription.sdp });
+}
+function makeViewer(host){
+  const rv = $('rvid');
+  rv.volume = +$('vVol').value;
+  const hello = () => { const pc = peers.get(host); if (!pc || pc.connectionState !== 'connected') rtcSend(host, { type: 'hello' }) };
+  hello(); viewerHello = setInterval(hello, 6000);
+  $('emptyMsg').classList.add('hide');
+  return {
+    onEvent(){},
+    play(){ const p = rv.play(); if (p) p.catch(() => { if (!unlocked) $('unlock').classList.remove('hide') }) },
+    pause(){}, seek(){},
+    time(){ return targetTime(state) },
+    playing(){ return !!(state && state.playing) },
+    buffering(){ return false },
+    stuck(){ return rv.paused && !!rv.srcObject },
+    destroy(){ closePeers() }
+  };
+}
+async function onRtc(d){
+  if (typeof d.from !== 'string' || d.from === cid || !state || d.key !== state.url) return;
+  const info = parseLink(state.url); if (!info || info.kind !== 'stream') return;
+  try {
+    if (d.type === 'hello' && info.host === cid && player) hostOffer(d.from);
+    else if (d.type === 'offer' && d.from === info.host && typeof d.sdp === 'string') {
+      const old = peers.get(d.from); if (old) try { old.close() } catch {}
+      const pc = new RTCPeerConnection(ICE); peers.set(d.from, pc);
+      pc.ontrack = e => {
+        const rv = $('rvid');
+        if (rv.srcObject !== e.streams[0]) { rv.srcObject = e.streams[0]; const p = rv.play(); if (p) p.catch(() => { if (!unlocked) $('unlock').classList.remove('hide') }) }
+      };
+      await pc.setRemoteDescription({ type: 'offer', sdp: d.sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      await gathered(pc);
+      rtcSend(d.from, { type: 'answer', sdp: pc.localDescription.sdp });
+    }
+    else if (d.type === 'answer' && typeof d.sdp === 'string') {
+      const pc = peers.get(d.from); if (pc && pc.signalingState === 'have-local-offer') await pc.setRemoteDescription({ type: 'answer', sdp: d.sdp });
+    }
+  } catch (e) { console.warn('rtc', e) }
+}
+$('fileBtn').addEventListener('click', () => $('fileIn').click());
+$('fileIn').addEventListener('change', () => {
+  const f = $('fileIn').files[0]; if (!f) return;
+  if (localFile) URL.revokeObjectURL(localFile.blob);
+  const key = 'stream:' + cid + ':' + encodeURIComponent(f.name.slice(0, 120)) + '~' + Math.random().toString(36).slice(2, 6);
+  localFile = { key, blob: URL.createObjectURL(f), name: f.name };
+  $('fileIn').value = '';
+  publishState({ url: key, t: 0, playing: true });
+  sys('Du streamst jetzt „' + f.name + '“. Lass diesen Tab offen, solange ihr schaut.');
+  applyState(state, true);
+});
+// Steuerung für Zuschauer eines Streams: Befehle gehen als Raum-Stand an den Streamenden
+$('vPlay').addEventListener('click', () => { unlocked = true; $('rvid').play().catch(() => {}); if (state) publishState({ playing: !state.playing, t: targetTime(state) }) });
+$('vBack').addEventListener('click', () => { if (state) publishState({ t: Math.max(0, targetTime(state) - 10) }) });
+$('vFwd').addEventListener('click', () => { if (state) publishState({ t: targetTime(state) + 10 }) });
+$('vVol').addEventListener('input', () => { $('rvid').volume = +$('vVol').value });
+function fmt(t){ t = Math.max(0, Math.floor(t)); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0') }
+setInterval(() => { if (state && !$('vbar').classList.contains('hide')) $('vTime').textContent = (state.playing ? 'läuft · ' : 'pausiert · ') + fmt(targetTime(state)) }, 500);
 
 /* ---------- Synchronisierung ---------- */
 function quiet(ms){ quietUntil = Math.max(quietUntil, Date.now() + ms) }
@@ -445,7 +579,7 @@ function connect(i = 0){
   let ever = false;
   c.on('connect', () => {
     ever = true; setNet('verbunden', 'on');
-    c.subscribe([PREFIX + room + '/state', PREFIX + room + '/chat', PREFIX + room + '/pres']);
+    c.subscribe([PREFIX + room + '/state', PREFIX + room + '/chat', PREFIX + room + '/pres', PREFIX + room + '/rtc/' + cid]);
     sendPres();
   });
   c.on('offline', () => setNet('offline – versuche erneut', 'bad'));
@@ -460,6 +594,7 @@ function connect(i = 0){
     if (kind === 'state') onRemoteState(d, packet && packet.retain);
     else if (kind === 'chat') onChat(d);
     else if (kind === 'pres') onPres(d);
+    else if (topic.endsWith('/rtc/' + cid)) onRtc(d);
   });
 }
 function setNet(txt, cls){ $('netTxt').textContent = txt; $('netDot').className = 'dot ' + cls }
